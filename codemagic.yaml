@@ -1,0 +1,138 @@
+workflows:
+  android-debug-apk:
+    name: Despesas — Android Debug APK
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      java: 21
+      vars:
+        GRADLE_VERSION: "9.3.1"
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper
+    scripts:
+      - name: Configurar Android SDK e aceitar licenças
+        script: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_DIR" ]; then
+            echo "Erro: ANDROID_SDK_ROOT/ANDROID_HOME não definido." >&2
+            exit 1
+          fi
+          echo "sdk.dir=$SDK_DIR" > "$CM_BUILD_DIR/local.properties"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0" || true
+          fi
+
+      - name: Preparar debug.keystore
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          if [ ! -f "$CM_BUILD_DIR/debug.keystore" ]; then
+            if [ -f "$CM_BUILD_DIR/debug.keystore.base64" ]; then
+              python3 -c "import base64, pathlib; pathlib.Path('debug.keystore').write_bytes(base64.b64decode(pathlib.Path('debug.keystore.base64').read_text()))"
+            else
+              keytool -genkeypair -v \
+                -keystore "$CM_BUILD_DIR/debug.keystore" \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=PT"
+            fi
+          fi
+
+      - name: Preparar Gradle 9.3.1
+        script: |
+          set -euo pipefail
+          if [ -x "$CM_BUILD_DIR/gradlew" ]; then
+            echo "GRADLE_CMD=$CM_BUILD_DIR/gradlew" >> "$CM_ENV"
+          else
+            GRADLE_DIR="/tmp/gradle-${GRADLE_VERSION}"
+            if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+              curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+              unzip -qo /tmp/gradle.zip -d /tmp
+            fi
+            echo "GRADLE_CMD=$GRADLE_DIR/bin/gradle" >> "$CM_ENV"
+          fi
+
+      - name: Compilar APK Debug
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          "$GRADLE_CMD" :app:assembleDebug --no-daemon --stacktrace
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk
+
+  android-release-build:
+    name: Despesas — Android Release (APK + AAB)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      java: 21
+      # Carregue a sua keystore em:
+      # Codemagic -> App Settings -> Code signing identities -> Android keystores
+      # com o Reference name "despesas_keystore" e key alias "upload".
+      android_signing:
+        - despesas_keystore
+      vars:
+        GRADLE_VERSION: "9.3.1"
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper
+    scripts:
+      - name: Configurar Android SDK e aceitar licenças
+        script: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_DIR" ]; then
+            echo "Erro: ANDROID_SDK_ROOT/ANDROID_HOME não definido." >&2
+            exit 1
+          fi
+          echo "sdk.dir=$SDK_DIR" > "$CM_BUILD_DIR/local.properties"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0" || true
+          fi
+
+      - name: Mapear variáveis de assinatura Release
+        script: |
+          set -euo pipefail
+          if [ -n "${CM_KEYSTORE_PATH:-}" ]; then
+            echo "KEYSTORE_PATH=$CM_KEYSTORE_PATH" >> "$CM_ENV"
+            echo "STORE_PASSWORD=$CM_KEYSTORE_PASSWORD" >> "$CM_ENV"
+            echo "KEY_PASSWORD=$CM_KEY_PASSWORD" >> "$CM_ENV"
+          fi
+
+      - name: Preparar Gradle 9.3.1
+        script: |
+          set -euo pipefail
+          if [ -x "$CM_BUILD_DIR/gradlew" ]; then
+            echo "GRADLE_CMD=$CM_BUILD_DIR/gradlew" >> "$CM_ENV"
+          else
+            GRADLE_DIR="/tmp/gradle-${GRADLE_VERSION}"
+            if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+              curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+              unzip -qo /tmp/gradle.zip -d /tmp
+            fi
+            echo "GRADLE_CMD=$GRADLE_DIR/bin/gradle" >> "$CM_ENV"
+          fi
+
+      - name: Compilar APK e AAB Release
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          if [ -z "${KEYSTORE_PATH:-}" ] || [ ! -f "$KEYSTORE_PATH" ]; then
+            echo "Erro: Keystore Release não encontrada. Configure 'despesas_keystore' (alias 'upload') em Codemagic -> Code signing identities -> Android keystores." >&2
+            exit 1
+          fi
+          "$GRADLE_CMD" :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+    artifacts:
+      - app/build/outputs/apk/release/*.apk
+      - app/build/outputs/bundle/release/*.aab
+      - app/build/outputs/mapping/**/mapping.txt
