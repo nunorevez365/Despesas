@@ -38,7 +38,41 @@ data class Despesa(
     val descricao: String,
     val dataMillis: Long,
     val criadoEm: Long = System.currentTimeMillis(),
+    val cartaoId: Long? = null,
+    val cartaoNome: String? = null,
 )
+
+data class CartaoPlafond(
+    val id: Long = 0L,
+    val nome: String,
+    val plafond: Double,
+    val limiarAlertaPct: Int = 80,
+    val corIndex: Int = 0,
+    val criadoEm: Long = System.currentTimeMillis(),
+)
+
+data class CartaoResumo(
+    val cartao: CartaoPlafond,
+    val gastoMes: Double,
+) {
+    val restante: Double
+        get() = cartao.plafond - gastoMes
+
+    val percentagemReal: Double
+        get() = if (cartao.plafond > 0.0) (gastoMes / cartao.plafond) * 100.0 else 0.0
+
+    val percentagemArredondada: Int
+        get() = percentagemReal.toInt().coerceAtLeast(0)
+
+    val progressoVisual: Float
+        get() = if (cartao.plafond > 0.0) (gastoMes / cartao.plafond).toFloat().coerceIn(0f, 1f) else 0f
+
+    val estaEsgotado: Boolean
+        get() = cartao.plafond > 0.0 && restante <= 0.0001
+
+    val estaEmAlerta: Boolean
+        get() = !estaEsgotado && cartao.plafond > 0.0 && percentagemReal >= cartao.limiarAlertaPct
+}
 
 data class EstiloCategoria(
     val icone: ImageVector,
@@ -60,6 +94,8 @@ object DespesasFormatador {
         "Lazer",
         "Outros",
     )
+
+    val LIMIARES_ALERTA: List<Int> = listOf(70, 80, 90)
 
     private val MESES_PT = arrayOf(
         "Janeiro",
@@ -156,6 +192,11 @@ object DespesasFormatador {
         val alvo = Calendar.getInstance().apply { timeInMillis = millis }
         return hoje.get(Calendar.YEAR) == alvo.get(Calendar.YEAR) &&
             hoje.get(Calendar.DAY_OF_YEAR) == alvo.get(Calendar.DAY_OF_YEAR)
+    }
+
+    fun corCartao(corIndex: Int): Color {
+        val idx = abs(corIndex) % CustomCategoryPalette.size
+        return CustomCategoryPalette[idx]
     }
 
     fun estiloCategoria(categoria: String): EstiloCategoria {

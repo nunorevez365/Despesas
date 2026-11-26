@@ -1,14 +1,19 @@
 package com.example
 
+import android.Manifest
 import android.app.Application
 import android.app.DatePickerDialog
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -50,6 +55,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.AccountBox
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DateRange
@@ -59,6 +66,8 @@ import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -73,9 +82,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -115,6 +127,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.example.ui.theme.CatLuzColor
 import com.example.ui.theme.DateMonoTextStyle
 import com.example.ui.theme.DespesasTheme
 import com.example.ui.theme.HeroAccentMint
@@ -140,6 +153,7 @@ import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.abs
 
 data class ResumoCategoria(
     val categoria: String,
@@ -151,7 +165,9 @@ data class DespesasUiState(
     val anoSelecionado: Int = Calendar.getInstance().get(Calendar.YEAR),
     val mesSelecionado: Int = Calendar.getInstance().get(Calendar.MONTH),
     val categoriaFiltro: String = DespesasFormatador.CATEGORIA_TODAS,
+    val cartaoFiltroId: Long? = null,
     val despesas: List<Despesa> = emptyList(),
+    val cartoesResumos: List<CartaoResumo> = emptyList(),
     val categoriasPersonalizadas: List<String> = emptyList(),
     val totalGasto: Double = 0.0,
     val topCategorias: List<ResumoCategoria> = emptyList(),
@@ -161,6 +177,11 @@ data class DespesasUiState(
 
     val filtrosDisponiveis: List<String>
         get() = listOf(DespesasFormatador.CATEGORIA_TODAS) + todasCategoriasSemFiltro
+
+    val cartaoFiltroNome: String?
+        get() = cartaoFiltroId?.let { id ->
+            cartoesResumos.firstOrNull { it.cartao.id == id }?.cartao?.nome
+        }
 
     val estaNoMesAtual: Boolean
         get() {
@@ -214,31 +235,104 @@ class DespesasViewModel(application: Application) : AndroidViewModel(application
         carregarDados()
     }
 
+    fun alternarFiltroCartao(cartaoId: Long) {
+        _uiState.update { atual ->
+            atual.copy(cartaoFiltroId = if (atual.cartaoFiltroId == cartaoId) null else cartaoId)
+        }
+        carregarDados()
+    }
+
+    fun definirFiltroCartao(cartaoId: Long?) {
+        _uiState.update { it.copy(cartaoFiltroId = cartaoId) }
+        carregarDados()
+    }
+
+    fun guardarCartao(
+        id: Long,
+        nome: String,
+        plafond: Double,
+        limiarPct: Int,
+        corIndex: Int,
+        onConcluido: (cartaoIdGuardado: Long) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val idFinal = withContext(Dispatchers.IO) {
+                val cartao = CartaoPlafond(
+                    id = id,
+                    nome = nome,
+                    plafond = plafond,
+                    limiarAlertaPct = limiarPct,
+                    corIndex = corIndex,
+                )
+                if (id == 0L) {
+                    db.inserirCartao(cartao)
+                } else {
+                    db.atualizarCartao(cartao)
+                    id
+                }
+            }
+            carregarDados()
+            onConcluido(idFinal)
+        }
+    }
+
+    fun eliminarCartao(cartao: CartaoPlafond, onConcluido: () -> Unit) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                db.eliminarCartao(cartao.id)
+            }
+            _uiState.update { atual ->
+                if (atual.cartaoFiltroId == cartao.id) {
+                    atual.copy(cartaoFiltroId = null)
+                } else {
+                    atual
+                }
+            }
+            carregarDados()
+            onConcluido()
+        }
+    }
+
     fun adicionarDespesa(
         valor: Double,
         categoria: String,
         descricao: String,
         dataMillis: Long,
-        onConcluido: () -> Unit,
+        cartaoId: Long?,
+        onConcluido: (alertaPlafond: String?) -> Unit,
     ) {
         viewModelScope.launch {
             val calDespesa = Calendar.getInstance().apply { timeInMillis = dataMillis }
             val anoDespesa = calDespesa.get(Calendar.YEAR)
             val mesDespesa = calDespesa.get(Calendar.MONTH)
 
-            withContext(Dispatchers.IO) {
+            val resumoCartaoAposGuardar = withContext(Dispatchers.IO) {
                 db.inserirDespesa(
                     Despesa(
                         valor = valor,
                         categoria = categoria,
                         descricao = descricao,
                         dataMillis = dataMillis,
+                        cartaoId = cartaoId,
                     ),
+                )
+                if (cartaoId != null) {
+                    db.obterResumoCartaoNoMes(cartaoId, anoDespesa, mesDespesa)
+                } else {
+                    null
+                }
+            }
+
+            val mensagemAlerta = resumoCartaoAposGuardar?.let { resumo ->
+                NotificacaoPlafondHelper.verificarENotificar(
+                    context = getApplication(),
+                    resumo = resumo,
+                    mesAnoLabel = DespesasFormatador.formatarMesAnoPt(anoDespesa, mesDespesa),
                 )
             }
 
             _uiState.update { estado ->
-                val filtroAjustado = if (
+                val filtroCategoriaAjustado = if (
                     estado.categoriaFiltro != DespesasFormatador.CATEGORIA_TODAS &&
                     !estado.categoriaFiltro.equals(categoria, ignoreCase = true)
                 ) {
@@ -246,14 +340,22 @@ class DespesasViewModel(application: Application) : AndroidViewModel(application
                 } else {
                     estado.categoriaFiltro
                 }
+                val filtroCartaoAjustado = if (
+                    estado.cartaoFiltroId != null && estado.cartaoFiltroId != cartaoId
+                ) {
+                    null
+                } else {
+                    estado.cartaoFiltroId
+                }
                 estado.copy(
                     anoSelecionado = anoDespesa,
                     mesSelecionado = mesDespesa,
-                    categoriaFiltro = filtroAjustado,
+                    categoriaFiltro = filtroCategoriaAjustado,
+                    cartaoFiltroId = filtroCartaoAjustado,
                 )
             }
             carregarDados()
-            onConcluido()
+            onConcluido(mensagemAlerta)
         }
     }
 
@@ -286,14 +388,19 @@ class DespesasViewModel(application: Application) : AndroidViewModel(application
     private fun carregarDados() {
         val estadoAtual = _uiState.value
         viewModelScope.launch {
-            val (lista, personalizadas) = withContext(Dispatchers.IO) {
+            val (lista, personalizadas, cartoes) = withContext(Dispatchers.IO) {
                 val despesas = db.listarDespesasPorMes(
                     ano = estadoAtual.anoSelecionado,
                     mesZeroBased = estadoAtual.mesSelecionado,
                     categoria = estadoAtual.categoriaFiltro,
+                    cartaoId = estadoAtual.cartaoFiltroId,
                 )
                 val cats = db.obterCategoriasPersonalizadas()
-                despesas to cats
+                val resumosCartoes = db.listarResumosCartoesNoMes(
+                    ano = estadoAtual.anoSelecionado,
+                    mesZeroBased = estadoAtual.mesSelecionado,
+                )
+                Triple(despesas, cats, resumosCartoes)
             }
 
             val total = lista.sumOf { it.valor }
@@ -316,6 +423,7 @@ class DespesasViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     despesas = lista,
+                    cartoesResumos = cartoes,
                     categoriasPersonalizadas = personalizadas,
                     totalGasto = total,
                     topCategorias = top,
@@ -336,6 +444,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NotificacaoPlafondHelper.criarCanalNotificacoes(this)
         enableEdgeToEdge()
         setContent {
             DespesasTheme {
@@ -343,6 +452,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+private enum class AbaPrincipal {
+    DESPESAS,
+    CARTOES,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -353,13 +467,38 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var abaSelecionada by remember { mutableStateOf(AbaPrincipal.DESPESAS) }
     var mostrarFolhaRegisto by remember { mutableStateOf(false) }
+    var cartaoPreSelecionadoFolha by remember { mutableStateOf<Long?>(null) }
     var despesaParaEliminar by remember { mutableStateOf<Despesa?>(null) }
     var mostrarMenuExportar by remember { mutableStateOf(false) }
+    var mostrarDialogoCartao by remember { mutableStateOf(false) }
+    var cartaoParaEditar by remember { mutableStateOf<CartaoPlafond?>(null) }
+    var temPermissaoNotif by remember {
+        mutableStateOf(NotificacaoPlafondHelper.temPermissaoNotificacoes(context))
+    }
+
+    BackHandler(enabled = abaSelecionada != AbaPrincipal.DESPESAS) {
+        abaSelecionada = AbaPrincipal.DESPESAS
+    }
+
+    val launcherPermissaoNotif = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { concedida ->
+        temPermissaoNotif = concedida || NotificacaoPlafondHelper.temPermissaoNotificacoes(context)
+    }
+
+    fun pedirPermissaoNotificacoesSeNecessario() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !temPermissaoNotif) {
+            launcherPermissaoNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val msgGuardada = stringResource(R.string.snackbar_expense_saved)
     val msgEliminada = stringResource(R.string.snackbar_expense_deleted)
     val msgCategoriaCriada = stringResource(R.string.snackbar_category_created)
+    val msgCartaoGuardado = stringResource(R.string.snackbar_card_saved)
+    val msgCartaoEliminado = stringResource(R.string.snackbar_card_deleted)
     val msgExportVazio = stringResource(R.string.export_empty_message)
     val msgExportErro = stringResource(R.string.export_error_message)
     val tituloPartilha = stringResource(R.string.export_chooser_title)
@@ -383,22 +522,25 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
         }
     }
 
+    val temCartaoEmAlerta = uiState.cartoesResumos.any { it.estaEmAlerta || it.estaEsgotado }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.navigationBarsPadding(),
-            )
+            SnackbarHost(hostState = snackbarHostState)
         },
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text(
-                            text = stringResource(R.string.app_name),
+                            text = if (abaSelecionada == AbaPrincipal.CARTOES) {
+                                stringResource(R.string.cards_section_title)
+                            } else {
+                                stringResource(R.string.app_name)
+                            },
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
@@ -485,28 +627,104 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
                 ),
             )
         },
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                NavigationBarItem(
+                    selected = abaSelecionada == AbaPrincipal.DESPESAS,
+                    onClick = { abaSelecionada = AbaPrincipal.DESPESAS },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.List,
+                            contentDescription = stringResource(R.string.tab_expenses),
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.tab_expenses),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    },
+                    modifier = Modifier.testTag("nav_tab_expenses"),
+                )
+                NavigationBarItem(
+                    selected = abaSelecionada == AbaPrincipal.CARTOES,
+                    onClick = { abaSelecionada = AbaPrincipal.CARTOES },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (temCartaoEmAlerta) {
+                                    Badge(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountBox,
+                                contentDescription = stringResource(R.string.tab_cards),
+                            )
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.tab_cards),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    },
+                    modifier = Modifier.testTag("nav_tab_cards"),
+                )
+            }
+        },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { mostrarFolhaRegisto = true },
-                icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = stringResource(R.string.cd_add_expense),
-                    )
-                },
-                text = {
-                    Text(
-                        text = stringResource(R.string.fab_new_expense),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .navigationBarsPadding()
-                    .testTag("add_expense_fab"),
-            )
+            if (abaSelecionada == AbaPrincipal.CARTOES) {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        cartaoParaEditar = null
+                        mostrarDialogoCartao = true
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = stringResource(R.string.cards_new_button),
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = stringResource(R.string.cards_new_button),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.testTag("add_card_fab"),
+                )
+            } else {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        cartaoPreSelecionadoFolha = uiState.cartaoFiltroId
+                        mostrarFolhaRegisto = true
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = stringResource(R.string.cd_add_expense),
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = stringResource(R.string.fab_new_expense),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.testTag("add_expense_fab"),
+                )
+            }
         },
     ) { innerPadding ->
         Box(
@@ -515,51 +733,100 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 720.dp),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 8.dp,
-                    bottom = 112.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item(key = "cartao_resumo") {
-                    CartaoResumoMensal(
-                        uiState = uiState,
-                        onMesAnterior = { viewModel.mudarMes(-1) },
-                        onMesSeguinte = { viewModel.mudarMes(1) },
-                        onVoltarMesAtual = { viewModel.voltarAoMesAtual() },
-                    )
-                }
-
-                item(key = "barra_filtros") {
-                    BarraFiltrosCategoria(
-                        categorias = uiState.filtrosDisponiveis,
-                        categoriaSelecionada = uiState.categoriaFiltro,
-                        onSelecionarCategoria = { viewModel.selecionarFiltroCategoria(it) },
-                    )
-                }
-
-                if (uiState.despesas.isEmpty()) {
-                    item(key = "estado_vazio") {
-                        CartaoEstadoVazio(
-                            temFiltroAtivo = uiState.categoriaFiltro != DespesasFormatador.CATEGORIA_TODAS,
-                            categoriaFiltro = uiState.categoriaFiltro,
+            if (abaSelecionada == AbaPrincipal.CARTOES) {
+                EcraCartoesPlafond(
+                    uiState = uiState,
+                    precisaPermissaoNotificacao = !temPermissaoNotif,
+                    onPedirPermissaoNotificacao = { pedirPermissaoNotificacoesSeNecessario() },
+                    onMesAnterior = { viewModel.mudarMes(-1) },
+                    onMesSeguinte = { viewModel.mudarMes(1) },
+                    onVoltarMesAtual = { viewModel.voltarAoMesAtual() },
+                    onNovoCartao = {
+                        cartaoParaEditar = null
+                        mostrarDialogoCartao = true
+                    },
+                    onEditarCartao = { cartao ->
+                        cartaoParaEditar = cartao
+                        mostrarDialogoCartao = true
+                    },
+                    onAbaterNoCartao = { cartaoId ->
+                        cartaoPreSelecionadoFolha = cartaoId
+                        mostrarFolhaRegisto = true
+                    },
+                    onVerDespesasDoCartao = { cartaoId ->
+                        viewModel.definirFiltroCartao(cartaoId)
+                        abaSelecionada = AbaPrincipal.DESPESAS
+                    },
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 720.dp),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 8.dp,
+                        bottom = 96.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item(key = "cartao_resumo") {
+                        CartaoResumoMensal(
+                            uiState = uiState,
+                            onMesAnterior = { viewModel.mudarMes(-1) },
+                            onMesSeguinte = { viewModel.mudarMes(1) },
+                            onVoltarMesAtual = { viewModel.voltarAoMesAtual() },
                         )
                     }
-                } else {
-                    items(
-                        items = uiState.despesas,
-                        key = { it.id },
-                    ) { despesa ->
-                        DespesaItemCard(
-                            despesa = despesa,
-                            onPedirEliminacao = { despesaParaEliminar = despesa },
+
+                    item(key = "seccao_cartoes_plafond") {
+                        SeccaoCartoesPlafond(
+                            resumos = uiState.cartoesResumos,
+                            cartaoFiltroId = uiState.cartaoFiltroId,
+                            precisaPermissaoNotificacao = !temPermissaoNotif,
+                            onPedirPermissaoNotificacao = { pedirPermissaoNotificacoesSeNecessario() },
+                            onNovoCartao = {
+                                cartaoParaEditar = null
+                                mostrarDialogoCartao = true
+                            },
+                            onEditarCartao = { cartao ->
+                                cartaoParaEditar = cartao
+                                mostrarDialogoCartao = true
+                            },
+                            onAlternarFiltroCartao = { id -> viewModel.alternarFiltroCartao(id) },
                         )
+                    }
+
+                    item(key = "barra_filtros") {
+                        BarraFiltrosCategoria(
+                            categorias = uiState.filtrosDisponiveis,
+                            categoriaSelecionada = uiState.categoriaFiltro,
+                            onSelecionarCategoria = { viewModel.selecionarFiltroCategoria(it) },
+                        )
+                    }
+
+                    if (uiState.despesas.isEmpty()) {
+                        item(key = "estado_vazio") {
+                            CartaoEstadoVazio(
+                                temFiltroAtivo = uiState.categoriaFiltro != DespesasFormatador.CATEGORIA_TODAS ||
+                                    uiState.cartaoFiltroNome != null,
+                                categoriaFiltro = listOfNotNull(
+                                    uiState.categoriaFiltro.takeIf { it != DespesasFormatador.CATEGORIA_TODAS },
+                                    uiState.cartaoFiltroNome,
+                                ).joinToString(" • "),
+                            )
+                        }
+                    } else {
+                        items(
+                            items = uiState.despesas,
+                            key = { it.id },
+                        ) { despesa ->
+                            DespesaItemCard(
+                                despesa = despesa,
+                                onPedirEliminacao = { despesaParaEliminar = despesa },
+                            )
+                        }
                     }
                 }
             }
@@ -572,6 +839,8 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
             categoriaInicial = uiState.categoriaFiltro.takeIf {
                 it != DespesasFormatador.CATEGORIA_TODAS
             } ?: DespesasFormatador.CATEGORIAS_PADRAO.first(),
+            cartoesResumos = uiState.cartoesResumos,
+            cartaoInicialId = cartaoPreSelecionadoFolha,
             onDismiss = { mostrarFolhaRegisto = false },
             onCriarCategoria = { novaCat, onPronta ->
                 viewModel.adicionarCategoriaPersonalizada(novaCat) { criada ->
@@ -579,16 +848,62 @@ private fun DespesasScreen(viewModel: DespesasViewModel) {
                     scope.launch { snackbarHostState.showSnackbar("$msgCategoriaCriada: $criada") }
                 }
             },
-            onGuardar = { valor, categoria, descricao, dataMillis ->
+            onCriarCartao = { nome, plafond, limiarPct, corIndex, onPronto ->
+                viewModel.guardarCartao(0L, nome, plafond, limiarPct, corIndex) { idCriado ->
+                    pedirPermissaoNotificacoesSeNecessario()
+                    if (idCriado > 0L) onPronto(idCriado)
+                    scope.launch { snackbarHostState.showSnackbar(msgCartaoGuardado) }
+                }
+            },
+            onGuardar = { valor, categoria, descricao, dataMillis, cartaoId ->
                 viewModel.adicionarDespesa(
                     valor = valor,
                     categoria = categoria,
                     descricao = descricao,
                     dataMillis = dataMillis,
-                ) {
+                    cartaoId = cartaoId,
+                ) { alertaPlafond ->
                     mostrarFolhaRegisto = false
-                    scope.launch { snackbarHostState.showSnackbar(msgGuardada) }
+                    scope.launch {
+                        if (alertaPlafond != null) {
+                            snackbarHostState.showSnackbar(
+                                message = alertaPlafond,
+                                duration = SnackbarDuration.Long,
+                            )
+                        } else {
+                            snackbarHostState.showSnackbar(msgGuardada)
+                        }
+                    }
                 }
+            },
+        )
+    }
+
+    if (mostrarDialogoCartao) {
+        DialogoCartaoPlafond(
+            cartaoParaEditar = cartaoParaEditar,
+            onDismiss = {
+                mostrarDialogoCartao = false
+                cartaoParaEditar = null
+            },
+            onGuardar = { id, nome, plafond, limiarPct, corIndex ->
+                viewModel.guardarCartao(id, nome, plafond, limiarPct, corIndex) { _ ->
+                    mostrarDialogoCartao = false
+                    cartaoParaEditar = null
+                    pedirPermissaoNotificacoesSeNecessario()
+                    scope.launch { snackbarHostState.showSnackbar(msgCartaoGuardado) }
+                }
+            },
+            onEliminar = if (cartaoParaEditar != null) {
+                { cartao ->
+                    viewModel.eliminarCartao(cartao) {
+                        mostrarDialogoCartao = false
+                        cartaoParaEditar = null
+                        scope.launch { snackbarHostState.showSnackbar(msgCartaoEliminado) }
+                    }
+                }
+            } else {
+                null
             },
         )
     }
@@ -796,6 +1111,20 @@ private fun CartaoResumoMensal(
                         )
                     }
                 }
+
+                uiState.cartaoFiltroNome?.let { nomeCartao ->
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = HeroAccentMint.copy(alpha = 0.22f),
+                    ) {
+                        Text(
+                            text = nomeCartao,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = HeroAccentMint,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
+                }
             }
 
             AnimatedVisibility(
@@ -991,6 +1320,21 @@ private fun DespesaItemCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                despesa.cartaoNome?.let { nomeCartao ->
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
+                    ) {
+                        Text(
+                            text = nomeCartao,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
 
             Row(
@@ -1077,9 +1421,12 @@ private fun CartaoEstadoVazio(
 private fun RegistoRapidoBottomSheet(
     categorias: List<String>,
     categoriaInicial: String,
+    cartoesResumos: List<CartaoResumo>,
+    cartaoInicialId: Long?,
     onDismiss: () -> Unit,
     onCriarCategoria: (String, (String) -> Unit) -> Unit,
-    onGuardar: (valor: Double, categoria: String, descricao: String, dataMillis: Long) -> Unit,
+    onCriarCartao: (nome: String, plafond: Double, limiarPct: Int, corIndex: Int, onPronto: (Long) -> Unit) -> Unit,
+    onGuardar: (valor: Double, categoria: String, descricao: String, dataMillis: Long, cartaoId: Long?) -> Unit,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1089,9 +1436,11 @@ private fun RegistoRapidoBottomSheet(
     var valorTexto by remember { mutableStateOf("") }
     var erroValor by remember { mutableStateOf(false) }
     var categoriaSelecionada by remember { mutableStateOf(categoriaInicial) }
+    var cartaoSelecionadoId by remember { mutableStateOf(cartaoInicialId) }
     var descricaoTexto by remember { mutableStateOf("") }
     var dataSelecionadaMillis by remember { mutableLongStateOf(DespesasFormatador.hojeMeioDiaMillis()) }
     var mostrarDialogoNovaCategoria by remember { mutableStateOf(false) }
+    var mostrarDialogoNovoCartao by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         delay(160)
@@ -1106,7 +1455,7 @@ private fun RegistoRapidoBottomSheet(
             focusRequester.requestFocus()
             return
         }
-        onGuardar(valor, categoriaSelecionada, descricaoTexto.trim(), dataSelecionadaMillis)
+        onGuardar(valor, categoriaSelecionada, descricaoTexto.trim(), dataSelecionadaMillis, cartaoSelecionadoId)
     }
 
     fun abrirSeletorData() {
@@ -1256,6 +1605,133 @@ private fun RegistoRapidoBottomSheet(
                 }
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.sheet_card_label),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "sem_cartao") {
+                        val selecionado = cartaoSelecionadoId == null
+                        FilterChip(
+                            selected = selecionado,
+                            onClick = { cartaoSelecionadoId = null },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.sheet_card_none),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            leadingIcon = if (selecionado) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("sheet_card_none"),
+                        )
+                    }
+
+                    items(items = cartoesResumos, key = { it.cartao.id }) { resumo ->
+                        val selecionado = cartaoSelecionadoId == resumo.cartao.id
+                        val corCartao = DespesasFormatador.corCartao(resumo.cartao.corIndex)
+                        FilterChip(
+                            selected = selecionado,
+                            onClick = { cartaoSelecionadoId = resumo.cartao.id },
+                            label = {
+                                val saldoFmt = DespesasFormatador.formatarEuros(resumo.restante.coerceAtLeast(0.0))
+                                Text(
+                                    text = "${resumo.cartao.nome} ($saldoFmt)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            leadingIcon = {
+                                if (selecionado) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(corCartao),
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                            modifier = Modifier.testTag("sheet_card_${resumo.cartao.id}"),
+                        )
+                    }
+
+                    item(key = "novo_cartao_chip") {
+                        AssistChip(
+                            onClick = { mostrarDialogoNovoCartao = true },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.sheet_new_card_chip),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                labelColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            ),
+                            border = null,
+                            modifier = Modifier.testTag("sheet_new_card_chip"),
+                        )
+                    }
+                }
+
+                val resumoSelecionado = cartoesResumos.firstOrNull { it.cartao.id == cartaoSelecionadoId }
+                val valorInserido = DespesasFormatador.parseValorEuro(valorTexto) ?: 0.0
+                if (resumoSelecionado != null && valorInserido > 0.0) {
+                    val novoGasto = resumoSelecionado.gastoMes + valorInserido
+                    val novoRestante = resumoSelecionado.cartao.plafond - novoGasto
+                    val novaPct = if (resumoSelecionado.cartao.plafond > 0.0) {
+                        (novoGasto / resumoSelecionado.cartao.plafond) * 100.0
+                    } else {
+                        0.0
+                    }
+                    val corAviso = when {
+                        novoRestante <= 0.0001 -> MaterialTheme.colorScheme.error
+                        novaPct >= resumoSelecionado.cartao.limiarAlertaPct -> CatLuzColor
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val textoPrevisao = if (novoRestante < -0.005) {
+                        "Excede o plafond em ${DespesasFormatador.formatarEuros(abs(novoRestante))} (${novaPct.toInt()}%)"
+                    } else {
+                        "Após esta despesa: restam ${DespesasFormatador.formatarEuros(novoRestante.coerceAtLeast(0.0))} (${novaPct.toInt()}% usado)"
+                    }
+                    Text(
+                        text = textoPrevisao,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = corAviso,
+                        modifier = Modifier.testTag("sheet_card_preview"),
+                    )
+                }
+            }
+
             OutlinedTextField(
                 value = descricaoTexto,
                 onValueChange = { descricaoTexto = it },
@@ -1368,6 +1844,19 @@ private fun RegistoRapidoBottomSheet(
             },
         )
     }
+
+    if (mostrarDialogoNovoCartao) {
+        DialogoCartaoPlafond(
+            cartaoParaEditar = null,
+            onDismiss = { mostrarDialogoNovoCartao = false },
+            onGuardar = { _, nome, plafond, limiarPct, corIndex ->
+                mostrarDialogoNovoCartao = false
+                onCriarCartao(nome, plafond, limiarPct, corIndex) { idCriado ->
+                    cartaoSelecionadoId = idCriado
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1458,13 +1947,14 @@ private fun gerarFicheiroCsv(
         OutputStreamWriter(FileOutputStream(ficheiro), StandardCharsets.UTF_8).use { writer ->
             // UTF-8 BOM para compatibilidade direta com Excel e acentos portugueses
             writer.write("\uFEFF")
-            writer.write("Data;Categoria;Descrição;Valor (€)\n")
+            writer.write("Data;Categoria;Cartão;Descrição;Valor (€)\n")
             despesas.forEach { d ->
                 val data = DespesasFormatador.formatarDataPt(d.dataMillis)
                 val categoria = escaparCelulaCsv(d.categoria)
+                val cartao = escaparCelulaCsv(d.cartaoNome ?: "")
                 val descricao = escaparCelulaCsv(d.descricao)
                 val valorPt = String.format(Locale.forLanguageTag("pt-PT"), "%.2f", d.valor)
-                writer.write("$data;$categoria;$descricao;$valorPt\n")
+                writer.write("$data;$categoria;$cartao;$descricao;$valorPt\n")
             }
         }
         ficheiro
